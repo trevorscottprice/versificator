@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { playMelody, playMelodyWithChords, playMelodyWithBass, playMelodyWithBassAndChords, stopAllOscillators, INSTRUMENTS, setInstrument } from '../utils/audioEngine'
+import { playMelody, playMelodyWithChords, playMelodyWithBass, playMelodyWithBassAndChords, stopAllOscillators, INSTRUMENTS, setInstrument, exportMelodyToWav } from '../utils/audioEngine'
 import { exportToABC, copyABCToClipboard } from '../utils/abcExporter'
 import { formatAlgorithmName } from '../utils/melodyGenerator'
 import { formatBassStyleName } from '../utils/bassGenerator'
@@ -14,6 +14,7 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
   const [selectedInstrument, setSelectedInstrument] = useState(INSTRUMENTS.PIANO)
   const [showBass, setShowBass] = useState(true)
   const [exportStatus, setExportStatus] = useState('')
+  const [isExportingWav, setIsExportingWav] = useState(false)
 
   // Calculate current BPM based on melody's base BPM and playback speed
   const currentBPM = Math.round(melody.bpm * playbackSpeed)
@@ -103,6 +104,62 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
     onRate(melody.id, value)
   }
 
+  const handleExportWav = async () => {
+    if (isExportingWav) return
+    setIsExportingWav(true)
+    setExportStatus('⏳ Rendering WAV…')
+
+    try {
+      // Apply the same tempo adjustment used for playback so the export matches
+      // what the user hears.
+      const adjustedMelody = {
+        ...melody,
+        notes: melody.notes.map(note => ({
+          ...note,
+          time: note.time / playbackSpeed,
+          duration: note.duration / playbackSpeed
+        }))
+      }
+
+      const adjustedBass = melody.bass ? {
+        ...melody.bass,
+        notes: melody.bass.notes.map(note => ({
+          ...note,
+          time: note.time / playbackSpeed,
+          duration: note.duration / playbackSpeed
+        }))
+      } : null
+
+      // Mirror the playback routing: bass+chords when bass is shown, otherwise
+      // chords-only (if toggled), otherwise melody alone.
+      const useBass = melody.bass && showBass
+      const options = {
+        instrument: selectedInstrument,
+        bass: useBass ? adjustedBass : null,
+        withChords: useBass || playWithChords
+      }
+
+      const blob = await exportMelodyToWav(adjustedMelody, options)
+
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `versificator-${formatAlgorithmName(melody.algorithm).replace(/\s+/g, '-').toLowerCase()}-${melody.id}.wav`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      URL.revokeObjectURL(url)
+
+      setExportStatus('✓ WAV downloaded!')
+      setTimeout(() => setExportStatus(''), 3000)
+    } catch (error) {
+      setExportStatus('✗ WAV export failed')
+      setTimeout(() => setExportStatus(''), 3000)
+    } finally {
+      setIsExportingWav(false)
+    }
+  }
+
   const handleExportABC = async () => {
     try {
       const abcNotation = exportToABC(melody, chordProgression)
@@ -137,6 +194,13 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
           <div className="export-section">
             <button onClick={handleExportABC} className="export-btn-small">
               📄 Export Sheet Music
+            </button>
+            <button
+              onClick={handleExportWav}
+              className="export-btn-small"
+              disabled={isExportingWav}
+            >
+              {isExportingWav ? '⏳ Rendering…' : '🎵 Export to WAV'}
             </button>
             {exportStatus && (
               <span className="export-status">{exportStatus}</span>
