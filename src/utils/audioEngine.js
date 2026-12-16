@@ -1,8 +1,7 @@
+import { getChordNotes, noteToMidi } from './musicTheory.js'
+
 let audioContext = null
 let masterGain = null
-let delayNode = null
-let delayGain = null
-let delayFeedback = null
 let currentInstrument = 'piano' // Default instrument
 
 export const INSTRUMENTS = {
@@ -13,34 +12,42 @@ export const INSTRUMENTS = {
   ORGAN: 'organ'
 }
 
+// Builds the master-gain + subtle delay output chain in the given context and
+// returns the master gain node. Shared by the realtime context and the offline
+// renderer so exported audio matches what playback sounds like.
+function buildOutputChain(ctx) {
+  // Create master gain
+  const master = ctx.createGain()
+  master.gain.value = 0.3
+
+  // Create delay effect (subtle, for depth)
+  const delayNode = ctx.createDelay(0.5) // Max 0.5 second delay
+  delayNode.delayTime.value = 0.15 // 150ms delay
+
+  const delayGain = ctx.createGain()
+  delayGain.gain.value = 0.2 // 20% wet signal
+
+  const delayFeedback = ctx.createGain()
+  delayFeedback.gain.value = 0.3 // 30% feedback for subtle echo
+
+  // Connect delay: input -> delay -> delayGain -> output
+  //                       -> delayFeedback -> back to delay input
+  delayNode.connect(delayGain)
+  delayNode.connect(delayFeedback)
+  delayFeedback.connect(delayNode)
+  delayGain.connect(ctx.destination)
+
+  // Master gain goes to both direct output and delay
+  master.connect(ctx.destination) // Dry signal
+  master.connect(delayNode) // Wet signal through delay
+
+  return master
+}
+
 export function initAudioContext() {
   if (!audioContext) {
     audioContext = new (window.AudioContext || window.webkitAudioContext)()
-
-    // Create master gain
-    masterGain = audioContext.createGain()
-    masterGain.gain.value = 0.3
-
-    // Create delay effect (subtle, for depth)
-    delayNode = audioContext.createDelay(0.5) // Max 0.5 second delay
-    delayNode.delayTime.value = 0.15 // 150ms delay
-
-    delayGain = audioContext.createGain()
-    delayGain.gain.value = 0.2 // 20% wet signal
-
-    delayFeedback = audioContext.createGain()
-    delayFeedback.gain.value = 0.3 // 30% feedback for subtle echo
-
-    // Connect delay: input -> delay -> delayGain -> output
-    //                       -> delayFeedback -> back to delay input
-    delayNode.connect(delayGain)
-    delayNode.connect(delayFeedback)
-    delayFeedback.connect(delayNode)
-    delayGain.connect(audioContext.destination)
-
-    // Master gain goes to both direct output and delay
-    masterGain.connect(audioContext.destination) // Dry signal
-    masterGain.connect(delayNode) // Wet signal through delay
+    masterGain = buildOutputChain(audioContext)
   }
   return audioContext
 }
@@ -314,16 +321,15 @@ function createOrganSound(ctx, frequency, duration, startTime, gainNode) {
   return oscillators
 }
 
-export function playNote(frequency, duration, startTime = 0, instrument = null) {
-  const ctx = initAudioContext()
-  const now = ctx.currentTime + startTime
-  const useInstrument = instrument || currentInstrument
-
+// Schedules a single note into the given context, routed to `destination`.
+// Works with both the realtime AudioContext and an OfflineAudioContext since
+// the instrument sound functions schedule relative to ctx.currentTime.
+function scheduleNote(ctx, destination, frequency, duration, startTime, instrument) {
   const gainNode = ctx.createGain()
-  gainNode.connect(masterGain)
+  gainNode.connect(destination)
 
   let oscillators
-  switch (useInstrument) {
+  switch (instrument) {
     case INSTRUMENTS.PIANO:
       oscillators = createPianoSound(ctx, frequency, duration, startTime, gainNode)
       break
@@ -345,6 +351,12 @@ export function playNote(frequency, duration, startTime = 0, instrument = null) 
 
   // Return all oscillators so they can be tracked and stopped
   return oscillators
+}
+
+export function playNote(frequency, duration, startTime = 0, instrument = null) {
+  const ctx = initAudioContext()
+  const useInstrument = instrument || currentInstrument
+  return scheduleNote(ctx, masterGain, frequency, duration, startTime, useInstrument)
 }
 
 export function midiToFrequency(midi) {
@@ -453,9 +465,9 @@ export function stopAllOscillators(oscillatorsOrLoopState) {
   }
 }
 
-export function playChord(chordNotes, duration = 1.0, startTime = 0, instrument = null) {
-  const ctx = initAudioContext()
-  const useInstrument = instrument || currentInstrument
+// Schedules a chord into the given context, routed to `destination`.
+// Shared by realtime playback and the offline renderer.
+function scheduleChord(ctx, destination, chordNotes, duration, startTime) {
   const oscillators = []
 
   // Create a warm, filtered gain node for chord accompaniment
@@ -468,9 +480,9 @@ export function playChord(chordNotes, duration = 1.0, startTime = 0, instrument 
   chordFilter.frequency.value = 1200 // Roll off highs
   chordFilter.Q.value = 0.7 // Gentle slope
 
-  // Connect: chord notes -> filter -> gain -> master
+  // Connect: chord notes -> filter -> gain -> destination
   chordFilter.connect(chordGain)
-  chordGain.connect(masterGain)
+  chordGain.connect(destination)
 
   chordNotes.forEach((note) => {
     const frequency = midiToFrequency(note.midi)
@@ -498,6 +510,51 @@ export function playChord(chordNotes, duration = 1.0, startTime = 0, instrument 
   })
 
   return oscillators
+}
+
+export function playChord(chordNotes, duration = 1.0, startTime = 0) {
+  const ctx = initAudioContext()
+  return scheduleChord(ctx, masterGain, chordNotes, duration, startTime)
+}
+
+// Groups melody notes by chordIndex and computes {chord, startTime, duration}
+// timings so the chord accompaniment spans each chord's run of notes.
+function computeChordTimings(notes) {
+  const chordTimings = []
+  let currentChordIndex = null
+  let chordStartTime = 0
+
+  notes.forEach((note) => {
+    if (note.chordIndex !== currentChordIndex) {
+      if (currentChordIndex !== null && chordTimings.length > 0) {
+        chordTimings[chordTimings.length - 1].duration = note.time - chordStartTime
+      }
+      currentChordIndex = note.chordIndex
+      chordStartTime = note.time
+      chordTimings.push({
+        chord: note.chord,
+        startTime: chordStartTime,
+        duration: 0
+      })
+    }
+  })
+
+  // Set duration for last chord
+  if (chordTimings.length > 0) {
+    const lastNote = notes[notes.length - 1]
+    chordTimings[chordTimings.length - 1].duration =
+      (lastNote.time + lastNote.duration) - chordTimings[chordTimings.length - 1].startTime
+  }
+
+  return chordTimings
+}
+
+// Resolves a chord name to playable note objects in the accompaniment octave.
+function chordToNotes(chord) {
+  return getChordNotes(chord).map(note => ({
+    note,
+    midi: noteToMidi(note, 3) // Play chords in lower octave
+  }))
 }
 
 // Play melody with bass line
@@ -636,50 +693,14 @@ export function playMelodyWithBassAndChords(melody, bass, onNotePlay = null, onC
   }
 
   // Play chords - group notes by chord position and play each chord
-  const chordTimings = []
-  let currentChordIndex = null
-  let chordStartTime = 0
-
-  melody.notes.forEach((note, index) => {
-    if (note.chordIndex !== currentChordIndex) {
-      if (currentChordIndex !== null && chordTimings.length > 0) {
-        chordTimings[chordTimings.length - 1].duration = note.time - chordStartTime
+  computeChordTimings(melody.notes).forEach(({ chord, startTime, duration }) => {
+    if (!loop || loopState.shouldContinue) {
+      const oscs = playChord(chordToNotes(chord), duration, startTime)
+      chordOscillators.push(...oscs)
+      if (loop && loopState) {
+        loopState.oscillators.push(...oscs)
       }
-      currentChordIndex = note.chordIndex
-      chordStartTime = note.time
-      chordTimings.push({
-        chord: note.chord,
-        startTime: chordStartTime,
-        duration: 0
-      })
     }
-  })
-
-  // Set duration for last chord
-  if (chordTimings.length > 0) {
-    const lastNote = melody.notes[melody.notes.length - 1]
-    chordTimings[chordTimings.length - 1].duration =
-      (lastNote.time + lastNote.duration) - chordTimings[chordTimings.length - 1].startTime
-  }
-
-  // Play each chord
-  chordTimings.forEach(({ chord, startTime, duration }) => {
-    // Import getChordNotes dynamically to avoid circular dependency
-    import('./musicTheory.js').then(({ getChordNotes, noteToMidi }) => {
-      if (!loop || loopState.shouldContinue) {
-        const chordNoteNames = getChordNotes(chord)
-        const chordNotes = chordNoteNames.map(note => ({
-          note,
-          midi: noteToMidi(note, 3) // Play chords in lower octave
-        }))
-
-        const oscs = playChord(chordNotes, duration, startTime)
-        chordOscillators.push(...oscs)
-        if (loop && loopState) {
-          loopState.oscillators.push(...oscs)
-        }
-      }
-    })
   })
 
   const totalDuration = melody.notes[melody.notes.length - 1].time +
@@ -750,50 +771,14 @@ export function playMelodyWithChords(melody, chordProgression, onNotePlay = null
   })
 
   // Play chords - group notes by chord position and play each chord
-  const chordTimings = []
-  let currentChordIndex = null
-  let chordStartTime = 0
-
-  melody.notes.forEach((note, index) => {
-    if (note.chordIndex !== currentChordIndex) {
-      if (currentChordIndex !== null && chordTimings.length > 0) {
-        chordTimings[chordTimings.length - 1].duration = note.time - chordStartTime
+  computeChordTimings(melody.notes).forEach(({ chord, startTime, duration }) => {
+    if (!loop || loopState.shouldContinue) {
+      const oscs = playChord(chordToNotes(chord), duration, startTime)
+      chordOscillators.push(...oscs)
+      if (loop && loopState) {
+        loopState.oscillators.push(...oscs)
       }
-      currentChordIndex = note.chordIndex
-      chordStartTime = note.time
-      chordTimings.push({
-        chord: note.chord,
-        startTime: chordStartTime,
-        duration: 0
-      })
     }
-  })
-
-  // Set duration for last chord
-  if (chordTimings.length > 0) {
-    const lastNote = melody.notes[melody.notes.length - 1]
-    chordTimings[chordTimings.length - 1].duration =
-      (lastNote.time + lastNote.duration) - chordTimings[chordTimings.length - 1].startTime
-  }
-
-  // Play each chord
-  chordTimings.forEach(({ chord, startTime, duration }) => {
-    // Import getChordNotes dynamically to avoid circular dependency
-    import('./musicTheory.js').then(({ getChordNotes, noteToMidi }) => {
-      if (!loop || loopState.shouldContinue) {
-        const chordNoteNames = getChordNotes(chord)
-        const chordNotes = chordNoteNames.map(note => ({
-          note,
-          midi: noteToMidi(note, 3) // Play chords in lower octave
-        }))
-
-        const oscs = playChord(chordNotes, duration, startTime)
-        chordOscillators.push(...oscs)
-        if (loop && loopState) {
-          loopState.oscillators.push(...oscs)
-        }
-      }
-    })
   })
 
   const totalDuration = melody.notes[melody.notes.length - 1].time +
@@ -826,4 +811,153 @@ export function setMasterVolume(volume) {
   if (masterGain) {
     masterGain.gain.value = Math.max(0, Math.min(1, volume))
   }
+}
+
+// ---------------------------------------------------------------------------
+// WAV export
+// ---------------------------------------------------------------------------
+
+// Extra silence appended after the last note while rendering so long instrument
+// releases (piano/bell/organ) and the delay-feedback tail aren't clipped. The
+// unused portion of this tail is trimmed back off after rendering.
+const RENDER_TAIL_SECONDS = 4.5
+const EXPORT_SAMPLE_RATE = 44100
+// Samples quieter than this (across all channels) count as silence when trimming
+// the tail. ~-66 dBFS: inaudible, but safely above the noise floor.
+const SILENCE_THRESHOLD = 0.0005
+// Short fade-out/pad kept after the last audible sample so the file doesn't end
+// on an abrupt cut.
+const TRIM_PAD_SECONDS = 0.1
+
+// Renders a melody (optionally with bass and/or chords) to an AudioBuffer using
+// an OfflineAudioContext, reusing the exact same synthesis as realtime playback.
+// Options:
+//   instrument: INSTRUMENTS.* for the melody voice (defaults to current)
+//   bass:       bass object ({ notes: [...] }) to render with the SYNTH voice
+//   withChords: whether to render chord accompaniment
+async function renderMelodyToBuffer(melody, { instrument = null, bass = null, withChords = false } = {}) {
+  if (!melody || !melody.notes || melody.notes.length === 0) {
+    throw new Error('Cannot export an empty melody')
+  }
+
+  const useInstrument = instrument || currentInstrument
+  const lastNote = melody.notes[melody.notes.length - 1]
+  const totalDuration = lastNote.time + lastNote.duration + RENDER_TAIL_SECONDS
+  const length = Math.ceil(totalDuration * EXPORT_SAMPLE_RATE)
+
+  const ctx = new OfflineAudioContext(2, length, EXPORT_SAMPLE_RATE)
+  const master = buildOutputChain(ctx)
+
+  // Melody voice
+  melody.notes.forEach((note) => {
+    scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, useInstrument)
+  })
+
+  // Bass voice (matches realtime: SYNTH instrument)
+  if (bass && bass.notes && bass.notes.length > 0) {
+    bass.notes.forEach((note) => {
+      scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, INSTRUMENTS.SYNTH)
+    })
+  }
+
+  // Chord accompaniment
+  if (withChords) {
+    computeChordTimings(melody.notes).forEach(({ chord, startTime, duration }) => {
+      scheduleChord(ctx, master, chordToNotes(chord), duration, startTime)
+    })
+  }
+
+  return ctx.startRendering()
+}
+
+// Returns the number of frames to keep so trailing silence is removed: the last
+// audible frame (any channel above SILENCE_THRESHOLD) plus a short pad. Falls
+// back to the full length if the buffer is entirely silent.
+function framesWithoutTrailingSilence(buffer) {
+  const numChannels = buffer.numberOfChannels
+  let lastSound = -1
+
+  for (let ch = 0; ch < numChannels; ch++) {
+    const data = buffer.getChannelData(ch)
+    // Only need to search past the loudest-ending channel found so far.
+    for (let i = buffer.length - 1; i > lastSound; i--) {
+      if (Math.abs(data[i]) > SILENCE_THRESHOLD) {
+        lastSound = i
+        break
+      }
+    }
+  }
+
+  if (lastSound < 0) return buffer.length // entirely silent
+
+  const pad = Math.round(TRIM_PAD_SECONDS * buffer.sampleRate)
+  return Math.min(buffer.length, lastSound + 1 + pad)
+}
+
+// Encodes an AudioBuffer into a 16-bit PCM WAV file as a Blob. Only the first
+// `numFrames` frames are written (defaults to the whole buffer).
+function audioBufferToWav(buffer, numFrames = buffer.length) {
+  const numChannels = buffer.numberOfChannels
+  const sampleRate = buffer.sampleRate
+  const bytesPerSample = 2 // 16-bit
+  const blockAlign = numChannels * bytesPerSample
+  const dataSize = numFrames * blockAlign
+  const bufferSize = 44 + dataSize
+
+  const arrayBuffer = new ArrayBuffer(bufferSize)
+  const view = new DataView(arrayBuffer)
+
+  const writeString = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i))
+    }
+  }
+
+  // RIFF header
+  writeString(0, 'RIFF')
+  view.setUint32(4, 36 + dataSize, true)
+  writeString(8, 'WAVE')
+
+  // fmt chunk
+  writeString(12, 'fmt ')
+  view.setUint32(16, 16, true) // chunk size
+  view.setUint16(20, 1, true) // audio format = PCM
+  view.setUint16(22, numChannels, true)
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * blockAlign, true) // byte rate
+  view.setUint16(32, blockAlign, true)
+  view.setUint16(34, bytesPerSample * 8, true) // bits per sample
+
+  // data chunk
+  writeString(36, 'data')
+  view.setUint32(40, dataSize, true)
+
+  // Interleave channels and convert float [-1, 1] to 16-bit PCM
+  const channels = []
+  for (let ch = 0; ch < numChannels; ch++) {
+    channels.push(buffer.getChannelData(ch))
+  }
+
+  let offset = 44
+  for (let frame = 0; frame < numFrames; frame++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      let sample = channels[ch][frame]
+      // Clamp to avoid wraparound distortion on peaks
+      sample = Math.max(-1, Math.min(1, sample))
+      // Scale to signed 16-bit range
+      sample = sample < 0 ? sample * 0x8000 : sample * 0x7fff
+      view.setInt16(offset, sample, true)
+      offset += bytesPerSample
+    }
+  }
+
+  return new Blob([arrayBuffer], { type: 'audio/wav' })
+}
+
+// Renders a melody to a WAV Blob suitable for download or playback, with any
+// trailing silence trimmed off.
+export async function exportMelodyToWav(melody, options = {}) {
+  const buffer = await renderMelodyToBuffer(melody, options)
+  const numFrames = framesWithoutTrailingSilence(buffer)
+  return audioBufferToWav(buffer, numFrames)
 }
