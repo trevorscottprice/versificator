@@ -1,4 +1,13 @@
 import { getChordNotes, noteToMidi } from './musicTheory.js'
+import {
+  SAMPLED_INSTRUMENTS,
+  isSampledInstrument,
+  getRealtimeSampledInstrument,
+  getLoadedSampledInstance,
+  createOfflineSampledInstrument,
+  startSampledNote,
+  stopAllSampled
+} from './sampledInstruments.js'
 
 let audioContext = null
 let masterGain = null
@@ -325,6 +334,18 @@ function createOrganSound(ctx, frequency, duration, startTime, gainNode) {
 // Works with both the realtime AudioContext and an OfflineAudioContext since
 // the instrument sound functions schedule relative to ctx.currentTime.
 function scheduleNote(ctx, destination, frequency, duration, startTime, instrument) {
+  // Sampled instruments are played via smplr rather than built from oscillators.
+  // The instance must already be loaded (callers preload before playback); if it
+  // isn't ready yet we fall through to the synth piano so playback isn't silent.
+  if (isSampledInstrument(instrument)) {
+    const instance = getLoadedSampledInstance(instrument)
+    if (instance) {
+      startSampledNote(instance, frequencyToMidi(frequency), duration, ctx.currentTime + startTime)
+      return [] // smplr manages its own voices; nothing to track/stop here
+    }
+    instrument = INSTRUMENTS.PIANO
+  }
+
   const gainNode = ctx.createGain()
   gainNode.connect(destination)
 
@@ -361,6 +382,54 @@ export function playNote(frequency, duration, startTime = 0, instrument = null) 
 
 export function midiToFrequency(midi) {
   return 440 * Math.pow(2, (midi - 69) / 12)
+}
+
+// Inverse of midiToFrequency. Exact for frequencies produced from MIDI numbers
+// (which is all of them here), used to feed sampled instruments that take MIDI.
+export function frequencyToMidi(frequency) {
+  return Math.round(69 + 12 * Math.log2(frequency / 440))
+}
+
+// The bass voice paired with a given melody instrument. Sampled melodies get a
+// sampled (electric) bass so the whole mix is recorded samples; synth melodies
+// keep the original synthesized bass. Keeps the "sampled" and "synth" worlds
+// internally consistent without adding a separate bass selector.
+function bassInstrumentFor(melodyInstrument) {
+  return isSampledInstrument(melodyInstrument)
+    ? SAMPLED_INSTRUMENTS.BASS_SAMPLED
+    : INSTRUMENTS.SYNTH
+}
+
+// Ensures a sampled instrument's samples are loaded before playback. A no-op
+// (resolved immediately) for synth instruments. UI awaits this so the first
+// note of a sampled melody isn't dropped while samples are still downloading.
+export async function preloadInstrument(instrument) {
+  if (!isSampledInstrument(instrument)) return
+  const ctx = initAudioContext()
+  await getRealtimeSampledInstrument(instrument, ctx, masterGain)
+}
+
+// Whether an instrument can play immediately. Synth instruments are always
+// ready; sampled instruments are ready only once their samples have loaded.
+export function isInstrumentReady(instrument) {
+  if (!isSampledInstrument(instrument)) return true
+  return getLoadedSampledInstance(instrument) !== null
+}
+
+// Preloads every sampled voice a playback will use: the melody instrument and,
+// when the bass line will play, its paired bass voice. UI awaits this before
+// starting so no voice is still downloading when the scheduler runs.
+export async function preloadPlayback(melodyInstrument, useBass = false) {
+  const instruments = [melodyInstrument]
+  if (useBass) instruments.push(bassInstrumentFor(melodyInstrument))
+  await Promise.all(instruments.map(preloadInstrument))
+}
+
+// Whether a full playback (melody + optional bass) can start immediately.
+export function isPlaybackReady(melodyInstrument, useBass = false) {
+  if (!isInstrumentReady(melodyInstrument)) return false
+  if (useBass && !isInstrumentReady(bassInstrumentFor(melodyInstrument))) return false
+  return true
 }
 
 export function playMelody(melody, onNotePlay = null, onComplete = null, loop = false, loopState = null) {
@@ -430,6 +499,10 @@ export function playMelody(melody, onNotePlay = null, onComplete = null, loop = 
 
 export function stopAllOscillators(oscillatorsOrLoopState) {
   const ctx = initAudioContext()
+
+  // Cut any ringing sampled notes (smplr voices aren't tracked in the arrays
+  // below). Harmless no-op when no sampled instrument has been used.
+  stopAllSampled()
 
   // Check if this is a loop state object
   if (oscillatorsOrLoopState && oscillatorsOrLoopState.shouldContinue !== undefined) {
@@ -605,8 +678,8 @@ export function playMelodyWithBass(melody, bass, onNotePlay = null, onComplete =
       const startTime = note.time
       const duration = note.duration
 
-      // Use a simpler, deeper sound for bass
-      const oscs = playNote(frequency, duration, startTime, INSTRUMENTS.SYNTH)
+      // Bass uses the sampled bass when the melody is sampled, else synth bass.
+      const oscs = playNote(frequency, duration, startTime, bassInstrumentFor(currentInstrument))
       bassOscillators.push(...oscs)
     })
   }
@@ -686,8 +759,8 @@ export function playMelodyWithBassAndChords(melody, bass, onNotePlay = null, onC
       const startTime = note.time
       const duration = note.duration
 
-      // Use a simpler, deeper sound for bass
-      const oscs = playNote(frequency, duration, startTime, INSTRUMENTS.SYNTH)
+      // Bass uses the sampled bass when the melody is sampled, else synth bass.
+      const oscs = playNote(frequency, duration, startTime, bassInstrumentFor(currentInstrument))
       bassOscillators.push(...oscs)
     })
   }
@@ -848,16 +921,35 @@ async function renderMelodyToBuffer(melody, { instrument = null, bass = null, wi
   const ctx = new OfflineAudioContext(2, length, EXPORT_SAMPLE_RATE)
   const master = buildOutputChain(ctx)
 
-  // Melody voice
-  melody.notes.forEach((note) => {
-    scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, useInstrument)
-  })
-
-  // Bass voice (matches realtime: SYNTH instrument)
-  if (bass && bass.notes && bass.notes.length > 0) {
-    bass.notes.forEach((note) => {
-      scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, INSTRUMENTS.SYNTH)
+  // Melody voice. Sampled instruments need their own instance bound to this
+  // offline context (loaded before rendering, since OfflineAudioContext can't
+  // fetch during startRendering); synth voices build oscillators inline.
+  if (isSampledInstrument(useInstrument)) {
+    const instance = await createOfflineSampledInstrument(useInstrument, ctx, master)
+    melody.notes.forEach((note) => {
+      // Offline context's currentTime is 0, so note.time is the absolute time.
+      startSampledNote(instance, note.midi, note.duration, note.time)
     })
+  } else {
+    melody.notes.forEach((note) => {
+      scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, useInstrument)
+    })
+  }
+
+  // Bass voice. Mirrors realtime: sampled bass under a sampled melody (its own
+  // offline instance), synth bass otherwise (oscillators inline).
+  if (bass && bass.notes && bass.notes.length > 0) {
+    const bassInstrument = bassInstrumentFor(useInstrument)
+    if (isSampledInstrument(bassInstrument)) {
+      const bassInstance = await createOfflineSampledInstrument(bassInstrument, ctx, master)
+      bass.notes.forEach((note) => {
+        startSampledNote(bassInstance, note.midi, note.duration, note.time)
+      })
+    } else {
+      bass.notes.forEach((note) => {
+        scheduleNote(ctx, master, midiToFrequency(note.midi), note.duration, note.time, bassInstrument)
+      })
+    }
   }
 
   // Chord accompaniment

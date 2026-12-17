@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
-import { playMelody, playMelodyWithChords, playMelodyWithBass, playMelodyWithBassAndChords, stopAllOscillators, INSTRUMENTS, setInstrument, exportMelodyToWav } from '../utils/audioEngine'
+import { playMelody, playMelodyWithChords, playMelodyWithBass, playMelodyWithBassAndChords, stopAllOscillators, INSTRUMENTS, setInstrument, exportMelodyToWav, preloadInstrument, isInstrumentReady, preloadPlayback, isPlaybackReady } from '../utils/audioEngine'
+import { SAMPLED_INSTRUMENTS } from '../utils/sampledInstruments'
 import { exportToABC, copyABCToClipboard } from '../utils/abcExporter'
 import { formatAlgorithmName } from '../utils/melodyGenerator'
 import { formatBassStyleName } from '../utils/bassGenerator'
@@ -11,10 +12,11 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
   const [playWithChords, setPlayWithChords] = useState(true)
   const [rating, setRating] = useState(melody.rating || 0)
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0)
-  const [selectedInstrument, setSelectedInstrument] = useState(INSTRUMENTS.PIANO)
+  const [selectedInstrument, setSelectedInstrument] = useState(SAMPLED_INSTRUMENTS.PIANO_SAMPLED)
   const [showBass, setShowBass] = useState(true)
   const [exportStatus, setExportStatus] = useState('')
   const [isExportingWav, setIsExportingWav] = useState(false)
+  const [isLoadingInstrument, setIsLoadingInstrument] = useState(false)
 
   // Calculate current BPM based on melody's base BPM and playback speed
   const currentBPM = Math.round(melody.bpm * playbackSpeed)
@@ -27,9 +29,15 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
   const handleInstrumentChange = (instrument) => {
     setSelectedInstrument(instrument)
     setInstrument(instrument)
+    // Start downloading samples right away so Play is responsive. isInstrumentReady
+    // is true immediately for synth voices, so this only fires for sampled ones.
+    if (!isInstrumentReady(instrument)) {
+      setIsLoadingInstrument(true)
+      preloadInstrument(instrument).finally(() => setIsLoadingInstrument(false))
+    }
   }
 
-  const handlePlay = () => {
+  const handlePlay = async () => {
     if (isPlaying) {
       stopAllOscillators(oscillators)
       setIsPlaying(false)
@@ -37,8 +45,22 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
       return
     }
 
-    setIsPlaying(true)
     setInstrument(selectedInstrument)
+
+    // Sampled voices must finish loading before the (synchronous) scheduler runs,
+    // or early notes are dropped. This covers the melody voice and, when the bass
+    // line will play, its paired bass voice. Synth voices resolve immediately.
+    const useBass = !!(melody.bass && showBass)
+    if (!isPlaybackReady(selectedInstrument, useBass)) {
+      setIsLoadingInstrument(true)
+      try {
+        await preloadPlayback(selectedInstrument, useBass)
+      } finally {
+        setIsLoadingInstrument(false)
+      }
+    }
+
+    setIsPlaying(true)
 
     // Create a tempo-adjusted copy of the melody
     const adjustedMelody = {
@@ -187,8 +209,8 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
 
       <div className="playback-controls">
         <div className="main-controls">
-          <button onClick={handlePlay} className="play-btn">
-            {isPlaying ? '⏸ Pause' : '▶ Play'}
+          <button onClick={handlePlay} className="play-btn" disabled={isLoadingInstrument}>
+            {isLoadingInstrument ? '⏳ Loading…' : (isPlaying ? '⏸ Pause' : '▶ Play')}
           </button>
 
           <div className="export-section">
@@ -241,11 +263,17 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
               onChange={(e) => handleInstrumentChange(e.target.value)}
               disabled={isPlaying}
             >
-              <option value={INSTRUMENTS.PIANO}>Piano</option>
-              <option value={INSTRUMENTS.GUITAR}>Guitar</option>
-              <option value={INSTRUMENTS.BELL}>Bell</option>
-              <option value={INSTRUMENTS.SYNTH}>Synth</option>
-              <option value={INSTRUMENTS.ORGAN}>Organ</option>
+              <optgroup label="Sampled (real recordings)">
+                <option value={SAMPLED_INSTRUMENTS.PIANO_SAMPLED}>Piano (Sampled)</option>
+                <option value={SAMPLED_INSTRUMENTS.GUITAR_SAMPLED}>Guitar (Sampled)</option>
+              </optgroup>
+              <optgroup label="Synthesized">
+                <option value={INSTRUMENTS.PIANO}>Piano (Synth)</option>
+                <option value={INSTRUMENTS.GUITAR}>Guitar (Synth)</option>
+                <option value={INSTRUMENTS.BELL}>Bell</option>
+                <option value={INSTRUMENTS.SYNTH}>Synth</option>
+                <option value={INSTRUMENTS.ORGAN}>Organ</option>
+              </optgroup>
             </select>
           </label>
 
