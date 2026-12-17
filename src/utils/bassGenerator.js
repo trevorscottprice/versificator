@@ -21,8 +21,11 @@ export function formatBassStyleName(styleKey) {
 // Bass-specific rhythm patterns (simpler and slower than melody)
 function generateBassRhythm(totalBeats, style) {
   const HALF = 2.0
+  const DOTTED_QUARTER = 1.5
   const QUARTER = 1.0
   const EIGHTH = 0.5
+  const DOTTED_EIGHTH = 0.75
+  const SIXTEENTH = 0.25
 
   switch (style) {
     case 'whole':
@@ -36,6 +39,25 @@ function generateBassRhythm(totalBeats, style) {
     case 'quarter':
       // Four notes per 2 beats
       return [EIGHTH, EIGHTH, EIGHTH, EIGHTH]
+
+    case 'gallop':
+      // Dotted "boom-tick" drive: two dotted-eighth + sixteenth cells (straight, not swung)
+      return [DOTTED_EIGHTH, SIXTEENTH, DOTTED_EIGHTH, SIXTEENTH]
+
+    case 'tresillo':
+      // 3+3+2: onsets on 1, the "a" of 1, and the "and" of 2.
+      // Beat 2's downbeat is tied over, not struck — that's the syncopation.
+      return [DOTTED_EIGHTH, DOTTED_EIGHTH, EIGHTH]
+
+    case 'habanera':
+      // Tango / "Habanera" cell: dotted-eighth, sixteenth, then two eighths.
+      // Onset on 1 and the "a" of 1, then even eighths through beat 2.
+      return [DOTTED_EIGHTH, SIXTEENTH, EIGHTH, EIGHTH]
+
+    case 'charleston':
+      // Classic jazz/funk figure: hit on beat 1, tie over beat 2,
+      // then push the "and" of 2.
+      return [DOTTED_QUARTER, EIGHTH]
 
     default:
       // Mixed pattern with emphasis on strong beats
@@ -306,7 +328,7 @@ function generateBassChordTones(chordProgression, config = {}) {
 function generateBassOctaveJump(chordProgression, config = {}) {
   const {
     octaveRange = [2, 3],
-    rhythmStyle = 'syncopated',
+    rhythmStyle = 'tresillo',
     chordTimes = null  // Times from melody for alignment
   } = config
 
