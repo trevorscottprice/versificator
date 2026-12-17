@@ -180,6 +180,10 @@ function MelodyGenerator({ chordProgression, onMelodyGenerated }) {
                 <option value="whole">Whole notes</option>
                 <option value="half">Half notes</option>
                 <option value="quarter">Quarter notes</option>
+                <option value="gallop">Gallop (dotted)</option>
+                <option value="tresillo">Tresillo (3+3+2)</option>
+                <option value="habanera">Habanera</option>
+                <option value="charleston">Charleston</option>
               </select>
             </label>
           </div>
