@@ -15,6 +15,8 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
   const [showBass, setShowBass] = useState(true)
   const [exportStatus, setExportStatus] = useState('')
   const [isExportingWav, setIsExportingWav] = useState(false)
+  // The "Paste into abcjs.net" hint only makes sense once sheet music is on the clipboard.
+  const [hasCopiedABC, setHasCopiedABC] = useState(false)
   const [isLoadingInstrument, setIsLoadingInstrument] = useState(false)
 
   // Calculate current BPM based on melody's base BPM and playback speed
@@ -213,6 +215,7 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
       const abcNotation = exportToABC(melody, chordProgression)
       await copyABCToClipboard(abcNotation)
       setExportStatus('✓ Copied to clipboard!')
+      setHasCopiedABC(true)
       setTimeout(() => setExportStatus(''), 3000)
     } catch (error) {
       setExportStatus('✗ Failed to copy')
@@ -240,9 +243,6 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
           </button>
 
           <div className="export-section">
-            <button onClick={handleExportABC} className="export-btn-small">
-              📄 Export Sheet Music
-            </button>
             <button
               onClick={handleExportWav}
               className="export-btn-small"
@@ -250,10 +250,13 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
             >
               {isExportingWav ? '⏳ Rendering…' : '🎵 Export to WAV'}
             </button>
+            <button onClick={handleExportABC} className="export-btn-small">
+              📄 Export Sheet Music
+            </button>
             {exportStatus && (
               <span className="export-status">{exportStatus}</span>
             )}
-            {!exportStatus && (
+            {!exportStatus && hasCopiedABC && (
               <span className="export-hint">
                 Paste into <a href="https://www.abcjs.net/abcjs-editor.html" target="_blank" rel="noopener noreferrer">abcjs.net</a>
               </span>
