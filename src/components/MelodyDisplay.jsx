@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { playMelody, playMelodyWithChords, playMelodyWithBass, playMelodyWithBassAndChords, stopAllOscillators, INSTRUMENTS, setInstrument, exportMelodyToWav, preloadInstrument, isInstrumentReady, preloadPlayback, isPlaybackReady } from '../utils/audioEngine'
 import { SAMPLED_INSTRUMENTS } from '../utils/sampledInstruments'
 import { exportToABC, copyABCToClipboard } from '../utils/abcExporter'
@@ -8,7 +8,6 @@ import { formatBassStyleName } from '../utils/bassGenerator'
 function MelodyDisplay({ melody, chordProgression, onRate }) {
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentNoteIndex, setCurrentNoteIndex] = useState(-1)
-  const [oscillators, setOscillators] = useState([])
   const [playWithChords, setPlayWithChords] = useState(true)
   const [rating, setRating] = useState(melody.rating || 0)
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0)
@@ -21,9 +20,30 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
   // Calculate current BPM based on melody's base BPM and playback speed
   const currentBPM = Math.round(melody.bpm * playbackSpeed)
 
+  // Loop state lives in a ref so the melody-change effect below can stop the
+  // loop that is actually running, not a stale copy captured by a closure.
+  const oscillatorsRef = useRef(null)
+  const isPlayingRef = useRef(false)
+  const startPlaybackRef = useRef(null)
+
+  // Must be declared before the melody effect: effects run in order, so this
+  // makes the melody effect see this render's startPlayback (new melody/settings).
+  useEffect(() => {
+    isPlayingRef.current = isPlaying
+    startPlaybackRef.current = startPlayback
+  })
+
   useEffect(() => {
     setRating(melody.rating || 0)
     setCurrentNoteIndex(-1)
+
+    // If a loop is running when a new melody arrives (e.g. Generate was clicked),
+    // swap it in immediately instead of continuing to loop the old one.
+    if (isPlayingRef.current) {
+      stopAllOscillators(oscillatorsRef.current)
+      oscillatorsRef.current = null
+      startPlaybackRef.current?.()
+    }
   }, [melody])
 
   const handleInstrumentChange = (instrument) => {
@@ -39,12 +59,18 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
 
   const handlePlay = async () => {
     if (isPlaying) {
-      stopAllOscillators(oscillators)
+      stopAllOscillators(oscillatorsRef.current)
+      oscillatorsRef.current = null
       setIsPlaying(false)
       setCurrentNoteIndex(-1)
       return
     }
 
+    await startPlayback()
+  }
+
+  // Starts looping playback of the current `melody` with the current settings.
+  const startPlayback = async () => {
     setInstrument(selectedInstrument)
 
     // Sampled voices must finish loading before the (synchronous) scheduler runs,
@@ -94,7 +120,7 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
         },
         true  // Enable looping
       )
-      setOscillators(loopState)
+      oscillatorsRef.current = loopState
     } else if (playWithChords) {
       const loopState = playMelodyWithChords(
         adjustedMelody,
@@ -106,7 +132,7 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
         },
         true  // Enable looping
       )
-      setOscillators(loopState)
+      oscillatorsRef.current = loopState
     } else {
       const loopState = playMelody(
         adjustedMelody,
@@ -117,7 +143,7 @@ function MelodyDisplay({ melody, chordProgression, onRate }) {
         },
         true  // Enable looping
       )
-      setOscillators(loopState)
+      oscillatorsRef.current = loopState
     }
   }
 
